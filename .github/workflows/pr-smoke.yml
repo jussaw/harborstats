@@ -6,6 +6,25 @@ on:
       - '.github/workflows/**'
       - 'devops/**'
       - 'web/**'
+  # Pushes to main run the same checks, then publish the deployable image.
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/**'
+      - 'devops/**'
+      - 'web/**'
+  # A manual run from main re-runs the deploy onto whatever :latest names now;
+  # it publishes nothing (the publish jobs are push-only).
+  workflow_dispatch:
+
+# Superseded runs on a pull request are cancelled. Runs on main queue instead,
+# so two quick merges publish :latest in merge order.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 jobs:
   fast-tests:
@@ -57,26 +76,15 @@ jobs:
         run: pnpm test:fast
 
   full-suite:
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest is now 26.04, where Playwright 1.59 can't install
+    # Chromium's system dependencies. Unpin once Playwright supports it.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
-    services:
-      postgres:
-        image: postgres:18
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: harborstats
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
 
+    # Tests run against a temporary SQLite file that the prepare step creates
+    # (see tests/helpers/test-env.ts); no database service is needed.
     env:
       CI: true
-      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/harborstats_test
       ADMIN_PASSWORD: harborstats-test-password
       ADMIN_SESSION_SECRET: harborstats-test-session-secret-please-change
       TEST_BASE_URL: http://127.0.0.1:3100
@@ -117,4 +125,211 @@ jobs:
         run: pnpm test:integration
 
       - name: End-to-end tests (Playwright, isolated test server)
-        run: pnpm exec playwright test
+        run: pnpm test:e2e
+
+  # Publishes ghcr.io/jussaw/harborstats. Gated on both smoke jobs because
+  # production follows :latest, so an image published from a red build would
+  # ship straight to production (and run its migrations there). Lives in this
+  # workflow so `needs:` can express that gate.
+  #
+  # Built on two native runners rather than one with QEMU: emulating an arm64
+  # Next.js build would take tens of minutes. Standard runners, including
+  # ubuntu-24.04-arm, are free on public repositories.
+  publish-image:
+    name: publish-image (${{ matrix.platform }})
+    needs: [fast-tests, full-suite]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Normalize platform for artifact name
+        run: echo "PLATFORM_PAIR=${PLATFORM//\//-}" >> "$GITHUB_ENV"
+        env:
+          PLATFORM: ${{ matrix.platform }}
+
+      # Labels only here; tags belong to the manifest, which publish-manifest
+      # assembles. org.opencontainers.image.source links the package to this
+      # repo.
+      - name: Derive image labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ./web
+          file: ./web/Dockerfile
+          target: runner
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.platform }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.platform }}
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ env.PLATFORM_PAIR }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Joins the two per-architecture digests into one multi-arch manifest, so
+  # ghcr.io/jussaw/harborstats:latest serves the right image to arm64 and x86
+  # hosts alike. Also tags it with the full commit sha, so a rollback can pin an
+  # exact build.
+  publish-manifest:
+    name: publish-manifest
+    needs: publish-image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The digest of the manifest just pushed, which deploy checks the pi4 against.
+    outputs:
+      digest: ${{ steps.inspect.outputs.digest }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Derive image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest
+            type=sha,format=long
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push manifest list
+        working-directory: /tmp/digests
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf 'ghcr.io/${{ github.repository }}@sha256:%s ' *)
+
+      - name: Inspect published manifest
+        id: inspect
+        run: |
+          docker buildx imagetools inspect ghcr.io/${{ github.repository }}:latest
+          digest=$(docker buildx imagetools inspect "ghcr.io/${{ github.repository }}:sha-${{ github.sha }}" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  # Puts the image just published live on pi4 within minutes, instead of at
+  # watchtower's nightly poll (which stays, as the backstop). Runs on pi4's own
+  # ephemeral runner (pi4/ci in portainer-compose), which asks the node's
+  # jussaw-server, over the LAN, to pull and recreate this one container. The
+  # token can do nothing else: it is a jussaw-server `recreate` token bound to
+  # the `sites` stack, held in the `pi4` environment, which only the default
+  # branch can use. Fails unless the recreated container runs the very manifest
+  # published above.
+  deploy:
+    name: deploy (pi4)
+    needs: publish-manifest
+    # A push to main once the image is published, or a manual run from
+    # main. Never a pull request: a fork's code must not reach a runner on
+    # the LAN.
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push' && needs.publish-manifest.result == 'success') ||
+      github.event_name == 'workflow_dispatch')
+    runs-on: [self-hosted, pi4]
+    environment: pi4
+    concurrency:
+      group: deploy-pi4-harborstats-web
+      cancel-in-progress: false
+    timeout-minutes: 15
+    permissions: {}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Recreate harborstats-web on pi4
+        env:
+          NODE: http://10.0.1.6:3900
+          CONTAINER: harborstats-web
+          IMAGE: ghcr.io/jussaw/harborstats
+          # Empty on a manual run, which deploys what :latest names now.
+          DIGEST: ${{ needs.publish-manifest.outputs.digest }}
+          JUSSAW_TOKEN: ${{ secrets.JUSSAW_TOKEN }}
+        run: |
+          if [ -z "$DIGEST" ]; then
+            repo=${IMAGE#ghcr.io/}
+            cred=()
+            if [ -n "${GHCR_TOKEN:-}" ]; then cred=(-u "$GITHUB_ACTOR:$GHCR_TOKEN"); fi
+            pull=$(curl -fsS "${cred[@]}" "https://ghcr.io/token?scope=repository:$repo:pull" | jq -r .token)
+            DIGEST=$(curl -fsS --head -H "Authorization: Bearer $pull" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+              "https://ghcr.io/v2/$repo/manifests/latest" | tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" { print $2 }')
+          fi
+          if ! [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::No manifest digest to deploy (got '$DIGEST')."
+            exit 1
+          fi
+          echo "Deploying $IMAGE@$DIGEST to $CONTAINER"
+
+          # jussaw-server blocks until the recreate settles, up to ?wait=
+          # seconds, and past that answers 202 with an op to poll.
+          auth=(-H "Authorization: Bearer $JUSSAW_TOKEN")
+          out=$(mktemp)
+          code=$(curl -sS -o "$out" -w '%{http_code}' -X POST "${auth[@]}" "$NODE/api/v1/containers/$CONTAINER/recreate?wait=300")
+          while [ "$code" = 202 ]; do
+            sleep 10
+            code=$(curl -sS -o "$out" -w '%{http_code}' "${auth[@]}" "$NODE/api/v1/ops/$(jq -r .op "$out")")
+          done
+          jq '{ ok, message, container }' "$out" || cat "$out"
+
+          if [ "$code" != 200 ] || [ "$(jq -r .ok "$out")" != true ]; then
+            jq -r '.log[]?' "$out" | tail -n 40
+            echo "::error::jussaw-server answered $code: $(jq -r '.message // "no message"' "$out")"
+            exit 1
+          fi
+          if ! jq -e --arg want "$IMAGE@$DIGEST" 'any(.container.repoDigests[]?; . == $want)' "$out" > /dev/null; then
+            echo "::error::$CONTAINER now runs $(jq -c .container.repoDigests "$out"), not $IMAGE@$DIGEST."
+            exit 1
+          fi
+          echo "::notice::$CONTAINER recreated on $IMAGE@$DIGEST."

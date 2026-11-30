@@ -21,7 +21,7 @@ This root README is the primary entrypoint for the repo. It covers how the proje
 ```text
 .
 ├── .github/     GitHub Actions workflows
-├── devops/      Docker Compose deployment stack, backup/restore scripts, and ops docs
+├── devops/      Backup/restore scripts and ops docs
 ├── web/         Next.js app, database schema, scripts, tests, and app-level README
 └── README.md    Root project guide
 ```
@@ -32,7 +32,7 @@ This root README is the primary entrypoint for the repo. It covers how the proje
 - React 19
 - TypeScript
 - Tailwind CSS v4
-- PostgreSQL 18
+- SQLite (better-sqlite3)
 - Drizzle ORM + Drizzle Kit
 - Vitest + Testing Library
 - Playwright
@@ -45,7 +45,6 @@ All app commands run from `web/`.
 
 - [Node.js](https://nodejs.org) 22.13 – 26.x (see `web/package.json` `engines.node` for the exact contract)
 - [pnpm](https://pnpm.io)
-- [Docker](https://www.docker.com) for the local Postgres database
 
 ### Local setup
 
@@ -53,14 +52,14 @@ All app commands run from `web/`.
 cd web
 cp .env.example .env
 pnpm install
-pnpm db:up
-pnpm db:migrate
+pnpm db:migrate   # creates web/data/harborstats.db
 pnpm dev
 ```
 
 The app runs at [http://localhost:3000](http://localhost:3000).
 
 After the app is running, sign in to `/admin/players` and create your player roster there.
+Then go to `/admin/settings` to set the game creation password — you will need it before recording any game.
 
 ## Environment variables
 
@@ -68,7 +67,7 @@ Configure local environment variables in `web/.env`.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DATABASE_URL` | `postgres://postgres:postgres@localhost:5432/harborstats` | Postgres connection string used by the app and scripts |
+| `DATABASE_PATH` | `./data/harborstats.db` | Path to the SQLite database file used by the app and scripts (a file path, not a URL) |
 | `ADMIN_PASSWORD` | required | Shared password for the `/admin` area |
 | `ADMIN_SESSION_SECRET` | required | Secret used to sign admin session cookies |
 | `ADMIN_SESSION_VERSION` | `1` | Optional; bumping or changing it invalidates all existing admin sessions without rotating `ADMIN_SESSION_SECRET` |
@@ -93,11 +92,22 @@ Run these from `web/`.
 | `pnpm test:e2e` | Prepare the test DB and run end-to-end tests |
 | `pnpm test:all` | Run fast, integration, and e2e suites |
 | `pnpm test:ci` | Build the app, then run the full CI-oriented test pipeline |
-| `pnpm db:up` | Start the local Postgres container from `web/docker-compose.yml` |
 | `pnpm db:generate` | Generate a new Drizzle migration from `db/schema.ts` changes |
-| `pnpm db:migrate` | Apply pending migrations |
-| `pnpm db:baseline` | Mark the initial migration as already applied for an existing database |
+| `pnpm db:migrate` | Apply pending migrations to the SQLite file at `DATABASE_PATH` |
 | `pnpm db:studio` | Open Drizzle Studio |
+
+## CI
+
+Pull requests are checked by the PR Smoke pipeline in [.github/workflows/pr-smoke.yml](.github/workflows/pr-smoke.yml). It runs on pull requests that change files under `.github/workflows/**`, `devops/**`, or `web/**`. The pipeline runs these checks in order:
+
+- Lint
+- DevOps shell tests
+- Build
+- Fast tests
+- Integration tests
+- End-to-end (Playwright) tests
+
+The same checks run again on every push to `main` that changes those paths. When they pass, the pipeline publishes the production image, `ghcr.io/jussaw/harborstats`, tagged `latest` and `sha-<commit>`, for `linux/amd64` and `linux/arm64`.
 
 ## Development workflow
 
@@ -130,18 +140,18 @@ pnpm test:e2e:install
 
 ## Deployment overview
 
-Production-style deployment assets live in `devops/`.
+Production runs the published image `ghcr.io/jussaw/harborstats` (the `runner` target of `web/Dockerfile`) as one container, `harborstats-web`, with the SQLite database file mounted at `/data/harborstats.db`.
 
-- `devops/docker-compose.yml` defines the deploy stack
-- `devops/deploy.sh` pulls the latest code, starts the database, runs pending migrations, then brings up the app
-- `web/Dockerfile` provides the `runner` and `migrator` image targets used by the deploy stack
-- The `baseline` job is never run by `devops/deploy.sh`; it is a manual, one-time step for an existing database that already contains the initial schema — see [devops/README.md](devops/README.md)
+- The compose stack that runs the container is kept outside this repo; it holds the app's settings (`ADMIN_PASSWORD`, `ADMIN_SESSION_SECRET`)
+- **Every merge to `main` goes live**: CI publishes a new `latest`, production follows it, and pending migrations run at startup
+- In production the app refuses to start on a missing or empty database. A fresh install sets `DATABASE_ALLOW_CREATE=1` for its first start only (see [devops/README.md](devops/README.md))
+- `devops/backup-db.sh` and `devops/restore-db.sh` back up and restore the SQLite file in the running container
 
-For the full deployment guide, including service roles, environment assumptions, and manual compose commands, see [devops/README.md](devops/README.md).
+For the full guide, including what the deploying stack must provide, rollbacks, backups and restores, see [devops/README.md](devops/README.md).
 
 ## Additional docs
 
 - [web/README.md](web/README.md): lower-level app README focused on the Next.js app itself
-- [devops/README.md](devops/README.md): deployment, backup, and restore guide
+- [devops/README.md](devops/README.md): release, backup, and restore guide
 - [CONTEXT.md](CONTEXT.md): the domain glossary and shared vocabulary for HarborStats
 - [PLAN.md](PLAN.md): the product roadmap; treat planning material as guidance for direction, not necessarily current behavior

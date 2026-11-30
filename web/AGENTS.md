@@ -14,7 +14,7 @@ warnings from Next.js.
   primitives in `components/ui/`
 - `lib/`: DB + domain logic (`games`, `players`, `admin-auth`, `game-auth`, date helpers)
 - `db/`: Drizzle schema and SQL migrations
-- `scripts/`: one-off scripts (`migrate.ts`, `baseline.ts`, `generate-pwa-icons.ts`)
+- `scripts/`: one-off scripts (`migrate.ts`, `generate-pwa-icons.ts`)
 - `proxy.ts`: admin route protection (`/admin/:path*`)
 
 ## Core App Patterns
@@ -59,6 +59,10 @@ Rules to preserve:
 - `players.name` is unique.
 - Deleting a player referenced by games must fail with `PlayerInUseError`.
 - Deleting a game cascades to its `game_players`.
+- A player can appear at most once per game. Enforced by the unique index
+  `game_players_game_id_player_id_unique` on (`game_id`, `player_id`) (`db/schema.ts`).
+- A game has at most one winner. Enforced by the partial unique index
+  `game_players_one_winner_per_game` on `game_id` where `is_winner = 1` (`db/schema.ts`).
 
 ## Audit Requirements
 
@@ -92,15 +96,26 @@ pnpm format:check
 pnpm build
 ```
 
-Database workflow (local dev DB runs via `web/docker-compose.yml`):
+Database workflow (SQLite file at `DATABASE_PATH`, default `./data/harborstats.db`, gitignored):
 
 ```bash
-pnpm db:up
 pnpm db:generate
 pnpm db:migrate
-pnpm db:baseline
 pnpm db:studio
 ```
+
+Database rules:
+
+- Open connections only through `openDatabase()` (`lib/sqlite.ts`); it sets `foreign_keys = ON`,
+  `journal_mode = WAL` and `busy_timeout = 5000`. A connection without `foreign_keys` would let a
+  game delete leave orphan scores.
+- Timestamps use `timestampText()` (`db/columns.ts`): UTC text, fixed width
+  `YYYY-MM-DDTHH:MM:SS.ffffffZ`. Inclusive upper bounds on timestamps compare against
+  `toDbTimestampCeil()`, because migrated rows carry microseconds.
+- Order player names with `playerNameOrder` (`lib/players.ts`, `COLLATE NOCASE`), never bare
+  `players.name`.
+- Tools that open their own connection — `pnpm db:studio`, the `sqlite3` CLI — run with foreign keys
+  off. Use them to inspect; if you must write in `sqlite3`, run `PRAGMA foreign_keys = ON;` first.
 
 Schema change protocol:
 
@@ -110,6 +125,11 @@ Schema change protocol:
    committing them
 4. Run `pnpm db:migrate`
 
+`runMigrations()` (`lib/migrate.ts`) switches foreign keys off while migrating, because drizzle-kit
+rebuilds SQLite tables (`DROP TABLE` + rename) inside a transaction where `PRAGMA foreign_keys` is
+ignored, and a cascade would delete every score. It fails the run if the migration leaves any
+foreign key violation. Always migrate through it.
+
 ## Git / Worktree Workflow
 
 - Use repo-local `.worktrees/` (already gitignored) for worktrees created by any agentic AI tool
@@ -117,8 +137,17 @@ Schema change protocol:
 
 ## Deployment Notes
 
-- `web/Dockerfile` has `runner` and `migrator` stages, consumed by `devops/docker-compose.yml`.
-- See `devops/README.md` for the deploy, backup, and restore workflows.
+- `web/Dockerfile`'s `runner` stage is the production image, published by CI as
+  `ghcr.io/jussaw/harborstats` on every push to `main`. It carries `db/migrations`, owns `/data`
+  (a bind-mounted host directory in production) and sets `DATABASE_PATH=/data/harborstats.db`.
+- Production follows `latest` automatically, so a merged migration reaches production with no
+  manual step. Make migrations safe to apply unattended.
+- Migrations run at server startup: `instrumentation.ts` `register()` calls
+  `prepareDatabaseAtStartup()` (`lib/startup.ts`) in the Node.js runtime and exits the process if it
+  throws, because Next would otherwise keep serving 500s. In production it refuses a missing or
+  table-less database unless `DATABASE_ALLOW_CREATE=1` (fresh installs only). Do not open the
+  database from `instrumentation.ts` any other way.
+- See `devops/README.md` for the release, rollback, backup, and restore workflows.
 
 ## Code Style and Quality Expectations
 
@@ -180,8 +209,8 @@ folders.
 Test commands — note the scopes:
 
 - `pnpm test` runs **unit + components only** (alias for `pnpm test:fast`).
-- `pnpm test:integration` and `pnpm test:e2e` auto-run the test-DB prepare step and need the
-  local DB running (`pnpm db:up`).
+- `pnpm test:integration` and `pnpm test:e2e` auto-run the test-DB prepare step, which recreates a
+  temporary SQLite file (never `DATABASE_PATH`; override with `TEST_DATABASE_PATH`).
 - `pnpm test:e2e:install` installs Chromium for Playwright (first-time setup).
 - `pnpm test:all` runs fast + integration + e2e.
 

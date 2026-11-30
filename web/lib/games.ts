@@ -1,6 +1,9 @@
-import { and, asc, count, desc, eq, gte, inArray, lte } from 'drizzle-orm';
+import { and, count, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
+import { toDbTimestampCeil } from '@/db/columns';
+import { isStorableTimestamp } from '@/lib/dates';
 import { games, gamePlayers, players } from '@/db/schema';
 import type { GamesPageFilters } from '@/lib/games-page-shared';
+import { playerNameOrder } from '@/lib/players';
 import { db } from './db';
 
 export interface GamePlayer {
@@ -36,7 +39,8 @@ const MIN_SCORE = 0;
 const MAX_SCORE = 30;
 
 function assertValidPlayedAt(playedAt: Date) {
-  if (!(playedAt instanceof Date) || !Number.isFinite(playedAt.getTime())) {
+  // Years outside 0000–9999 can't be stored in the fixed-width timestamp text.
+  if (!(playedAt instanceof Date) || !isStorableTimestamp(playedAt)) {
     throw new GameValidationError('Played date must be valid.');
   }
 }
@@ -98,23 +102,27 @@ export async function createGame(input: {
   assertValidPlayedAt(input.playedAt);
   const normalizedPlayers = validateAndNormalizeGamePlayers(input.players);
 
-  return db.transaction(async (tx) => {
-    const [{ id }] = await tx
+  // better-sqlite3 transactions are synchronous: the callback must not await.
+  return db.transaction((tx) => {
+    const [{ id }] = tx
       .insert(games)
       .values({
         playedAt: input.playedAt,
         notes: input.notes,
         submittedFromIp: input.submittedFromIp,
       })
-      .returning({ id: games.id });
-    await tx.insert(gamePlayers).values(
-      normalizedPlayers.map((p) => ({
-        gameId: id,
-        playerId: p.playerId,
-        score: p.score,
-        isWinner: p.isWinner,
-      })),
-    );
+      .returning({ id: games.id })
+      .all();
+    tx.insert(gamePlayers)
+      .values(
+        normalizedPlayers.map((p) => ({
+          gameId: id,
+          playerId: p.playerId,
+          score: p.score,
+          isWinner: p.isWinner,
+        })),
+      )
+      .run();
     return id;
   });
 }
@@ -136,22 +144,26 @@ export async function updateGame(
   assertValidPlayedAt(input.playedAt);
   const normalizedPlayers = validateAndNormalizeGamePlayers(input.players);
 
-  return db.transaction(async (tx) => {
-    const updated = await tx
+  // better-sqlite3 transactions are synchronous: the callback must not await.
+  return db.transaction((tx) => {
+    const updated = tx
       .update(games)
       .set({ playedAt: input.playedAt, notes: input.notes })
       .where(eq(games.id, id))
-      .returning({ id: games.id });
+      .returning({ id: games.id })
+      .all();
     if (updated.length === 0) return false;
-    await tx.delete(gamePlayers).where(eq(gamePlayers.gameId, id));
-    await tx.insert(gamePlayers).values(
-      normalizedPlayers.map((p) => ({
-        gameId: id,
-        playerId: p.playerId,
-        score: p.score,
-        isWinner: p.isWinner,
-      })),
-    );
+    tx.delete(gamePlayers).where(eq(gamePlayers.gameId, id)).run();
+    tx.insert(gamePlayers)
+      .values(
+        normalizedPlayers.map((p) => ({
+          gameId: id,
+          playerId: p.playerId,
+          score: p.score,
+          isWinner: p.isWinner,
+        })),
+      )
+      .run();
     return true;
   });
 }
@@ -167,6 +179,41 @@ export async function deleteGame(id: number): Promise<boolean> {
   return deleted.length > 0;
 }
 
+const ROW_KEY_PATTERN = /^(?:player_id|score|is_winner)_(\d+)$/;
+
+/**
+ * Guards against a caller submitting non-contiguous row indices (e.g. rows 0 and
+ * 2 with no row 1). The parse loop stops at the first absent `player_id_<row>`,
+ * so without this check every row past the gap would be dropped silently and the
+ * game would be recorded with fewer participants than were submitted.
+ *
+ * Checks all three field prefixes (`player_id_`, `score_`, `is_winner_`) so
+ * that orphan score or winner keys past the last `player_id_` key are also
+ * caught — otherwise those values would be silently discarded.
+ */
+function assertNoRowIndexGap(formData: FormData, missingRow: number) {
+  const keys = Array.from(formData.keys());
+  keys.some((key) => {
+    const match = ROW_KEY_PATTERN.exec(key);
+    if (match && Number(match[1]) >= missingRow) {
+      throw new GameValidationError('Form data has a gap in row indices.');
+    }
+    return false;
+  });
+}
+
+/**
+ * Turns the game form's flat `player_id_<row>` / `score_<row>` /
+ * `is_winner_<row>` fields into a participant list.
+ *
+ * Half-filled rows are rejected rather than skipped: dropping them would record
+ * a game missing a participant, and — because the winner is derived from the
+ * surviving rows when no winner is checked — could hand the win to the wrong
+ * player. A fully blank row is still skipped, since the form always renders a
+ * fixed number of rows and trailing ones are normally left empty.
+ *
+ * Row numbers in error messages are 1-based to match what the form shows.
+ */
 export function parseGameFormData(formData: FormData): {
   playedAt: Date;
   notes: string;
@@ -180,13 +227,22 @@ export function parseGameFormData(formData: FormData): {
   let row = 0;
   while (formData.has(`player_id_${row}`)) {
     const playerId = formData.get(`player_id_${row}`) as string;
-    const score = formData.get(`score_${row}`) as string;
+    const score = formData.get(`score_${row}`) as string | null;
     const isWinner = formData.get(`is_winner_${row}`) === '1';
-    if (playerId && score !== null && score !== '') {
+    const hasScore = score !== null && score !== '';
+    if (playerId && !hasScore) {
+      throw new GameValidationError(`Row ${row + 1} is missing a score.`);
+    }
+    if (!playerId && hasScore) {
+      throw new GameValidationError(`Row ${row + 1} is missing a player.`);
+    }
+    if (playerId) {
       playersList.push({ playerId: Number(playerId), score: Number(score), isWinner });
     }
     row += 1;
   }
+  assertNoRowIndexGap(formData, row);
+
   const hasExplicitWinner = playersList.some((p) => p.isWinner);
   if (!hasExplicitWinner && playersList.length > 0) {
     const maxScore = Math.max(...playersList.map((p) => p.score));
@@ -260,7 +316,10 @@ function getGamesPageWhere(filters: GamesPageFilters) {
   }
 
   if (filters.to) {
-    conditions.push(lte(games.playedAt, filters.to));
+    // Inclusive bound through the end of the millisecond: rows carried over
+    // from Postgres keep microseconds (`…485225Z`) that a plain `…485000Z`
+    // bound would exclude. Bound as raw text so the column encoder is skipped.
+    conditions.push(lte(games.playedAt, sql`${toDbTimestampCeil(filters.to)}`));
   }
 
   if (conditions.length === 0) {
@@ -297,7 +356,7 @@ export async function listRecentGames(limit = DEFAULT_RECENT_GAMES_LIMIT): Promi
     .innerJoin(gamePlayers, eq(gamePlayers.gameId, games.id))
     .innerJoin(players, eq(players.id, gamePlayers.playerId))
     .where(inArray(games.id, gameIds))
-    .orderBy(desc(games.playedAt), desc(games.id), asc(players.name));
+    .orderBy(desc(games.playedAt), desc(games.id), playerNameOrder);
   return groupGameRows(rows);
 }
 
@@ -323,7 +382,7 @@ export async function listGamesForPlayer(playerId: number): Promise<RecentGame[]
           .where(eq(gamePlayers.playerId, playerId)),
       ),
     )
-    .orderBy(desc(games.playedAt), desc(games.id), asc(players.name));
+    .orderBy(desc(games.playedAt), desc(games.id), playerNameOrder);
 
   return groupGameRows(rows);
 }
@@ -375,7 +434,7 @@ export async function listGamesPage(
     .innerJoin(gamePlayers, eq(gamePlayers.gameId, games.id))
     .innerJoin(players, eq(players.id, gamePlayers.playerId))
     .where(inArray(games.id, gameIds))
-    .orderBy(desc(games.playedAt), desc(games.id), asc(players.name));
+    .orderBy(desc(games.playedAt), desc(games.id), playerNameOrder);
 
   const groupedGames = new Map(groupGameRows(rows).map((game) => [game.id, game]));
 
@@ -403,7 +462,7 @@ export async function listAllGames(): Promise<RecentGame[]> {
     .from(games)
     .innerJoin(gamePlayers, eq(gamePlayers.gameId, games.id))
     .innerJoin(players, eq(players.id, gamePlayers.playerId))
-    .orderBy(desc(games.playedAt), desc(games.id), asc(players.name));
+    .orderBy(desc(games.playedAt), desc(games.id), playerNameOrder);
   return groupGameRows(rows);
 }
 
@@ -428,7 +487,7 @@ export async function getGameForEdit(id: number): Promise<GameForEdit | null> {
     .innerJoin(gamePlayers, eq(gamePlayers.gameId, games.id))
     .innerJoin(players, eq(players.id, gamePlayers.playerId))
     .where(eq(games.id, id))
-    .orderBy(asc(players.name));
+    .orderBy(playerNameOrder);
   if (rows.length === 0) return null;
   return {
     id: rows[0].id,
