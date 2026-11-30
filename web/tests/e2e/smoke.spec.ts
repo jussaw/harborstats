@@ -246,6 +246,11 @@ test('admin login, edit game, and logout work', async ({ page }) => {
   await page.getByLabel('Score').nth(0).selectOption('5');
   await pickPlayer(page, 1, 'Cara', 'ca');
   await page.getByLabel('Score').nth(1).selectOption('11');
+  // Cara now has the top score, and an explicit winner must be the top scorer,
+  // so move the star off Ada. Ada's star reads "Remove winner", which makes
+  // Cara's the first "Mark as winner" button.
+  await page.getByRole('button', { name: 'Mark as winner' }).first().click();
+  await expect(page.getByRole('button', { name: 'Remove winner' })).toHaveCount(1);
   await page.getByLabel('Notes').fill('Updated harbor game');
   await Promise.all([
     page.waitForURL(/\/admin\/games$/, { timeout: 15_000 }),
