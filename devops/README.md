@@ -1,169 +1,125 @@
 # HarborStats DevOps Guide
 
-This directory contains the deployment assets for the HarborStats repo. It is aimed at a single-host Docker Compose deployment where the application image is built from the local `web/` app and the database runs in a named Docker volume.
+Production runs one container from the published image `ghcr.io/jussaw/harborstats`, with the SQLite database file in a host directory mounted at `/data`. The compose stack that runs it is kept outside this repo. This directory holds the backup and restore scripts and the operational docs. It no longer contains a compose file or a deploy script.
 
 ## Files in this directory
 
-- `README.md`: deployment, backup, and restore guide for the tracked `devops/` assets
-- `docker-compose.yml`: deployment stack definition
-- `deploy.sh`: convenience script that pulls the latest code and performs the standard deploy sequence
-- `.env.example`: example production environment file for Docker Compose and the backup/restore scripts
-- `backup-db.sh`: production backup script that writes timestamped Postgres dumps to the host filesystem
-- `restore-db.sh`: production restore script that replaces the deployed database from a selected dump
-- `tests/backup-restore.test.sh`: shell test coverage for the backup and restore scripts
+- `README.md`: release, backup, and restore guide
+- `.env.example`: example `devops/.env` for the backup and restore scripts
+- `backup-db.sh`: production backup script that writes timestamped SQLite backups to the host filesystem
+- `restore-db.sh`: production restore script that replaces the deployed database file with a selected backup
+- `tests/backup-restore.test.sh`: shell test coverage for the backup and restore scripts and the Dockerfile
 
-## Stack overview
+## How a change reaches production
 
-`devops/docker-compose.yml` defines these services:
+1. A pull request passes the PR Smoke checks (see the root `README.md`) and is merged to `main`
+2. On the push to `main`, the same workflow runs its checks again. If both jobs pass, it builds the `runner` target of `web/Dockerfile` for `linux/amd64` and `linux/arm64` on native runners and publishes one multi-arch manifest tagged `latest` and `sha-<full commit sha>`
+3. Production follows `latest`: the new digest is pulled and `harborstats-web` is recreated with the same settings
+4. On start the app applies pending migrations before it serves requests (`web/instrumentation.ts` → `web/lib/startup.ts`). A failed migration stops the container
 
-- `db`: PostgreSQL 18 with persistent storage in the `pgdata` named volume
-- `web`: the HarborStats app, built from `../web` using the `runner` target in `web/Dockerfile`
-- `migrate`: one-off migration runner, built from `../web` using the `migrator` target
-- `baseline`: one-off baseline marker for existing databases that already have the initial schema
-- `pgadmin`: optional pgAdmin instance for inspecting the database
+There is no manual deploy step: **every merge to `main` that touches `web/`, `devops/` or `.github/workflows/` goes live**, including its migrations. Before merging a risky schema change, take a backup on the production host (`./devops/backup-db.sh`). To roll out a published image right away, redeploy the stack that runs it with a fresh pull.
 
-Published ports from the current compose file:
+### Rolling back an image
 
-- `23413`: HarborStats web app
-- `127.0.0.1:5050`: pgAdmin, only when the `pgadmin` compose profile is enabled
+Pin the service to an earlier build in the deploying compose file, for example `image: ghcr.io/jussaw/harborstats:sha-<commit>`, and redeploy it. An updater that follows tags only re-pulls the tag a container already uses, so a pinned `sha-` tag stays put. Migrations only move forward: if the newer image already migrated the database, an older image may not understand the new schema. In that case, also restore the backup taken before the merge.
 
-## Required environment variables
+## What the deploying stack provides
 
-The deploy stack expects these values to be available to Docker Compose when you start it. The simplest production setup is to copy `.env.example` to `devops/.env` and edit it there.
+The image sets `NODE_ENV=production`, `PORT=3000` and `DATABASE_PATH=/data/harborstats.db`, and runs as the `nextjs` user (uid `1001`). The compose service that runs it provides:
+
+| Setting | Required | Notes |
+| --- | --- | --- |
+| `container_name: harborstats-web` | Yes, for the scripts | `backup-db.sh` and `restore-db.sh` find the app by this name (override with `CONTAINER_NAME`) |
+| A mount at `/data` | Yes | Holds `harborstats.db` and, while the app runs, its `-wal` and `-shm` files. The directory must be writable by uid `1001` |
+| Port `3000` | Yes | The app listens here inside the container |
+| `ADMIN_PASSWORD` | Yes | Shared password for the admin UI |
+| `ADMIN_SESSION_SECRET` | Yes | Signs the admin session and game-unlock cookies. Changing it signs everyone out |
+| `ADMIN_SESSION_VERSION` | No (default `1`) | Bump it and recreate the container to invalidate all admin sessions without rotating `ADMIN_SESSION_SECRET`. Write it as `${…:-1}` so an empty value reaches the app as `1`, not as an empty string |
+| `DATABASE_ALLOW_CREATE` | No | **Fresh installs only**, see below. Never set it on a deployment that has data |
+| `TZ` | No | Only affects server-rendered defaults such as the new-game form's time; timestamps are stored in UTC |
+
+### Empty-database guard
+
+In production the app refuses to start if the database file is missing or contains no tables. The container exits with code 1 and logs:
+
+```text
+Error: Refusing to start: database at /data/harborstats.db is missing or empty. Set DATABASE_ALLOW_CREATE=1 for a fresh install.
+```
+
+This stops a wrong mount or path from quietly serving an empty site. With a restart policy the container keeps retrying and logging the same line until the mount is fixed. On a normal start the log shows `[startup] Opened the existing database at /data/harborstats.db`; on a first start with `DATABASE_ALLOW_CREATE=1` it shows `[startup] Created a new database at /data/harborstats.db`.
+
+### Fresh install
+
+1. Create the data directory on the host and give it to uid `1001` (`sudo install -d -o 1001 -g 1001 <dir>`). Docker would otherwise create a missing bind-mount source owned by root, and SQLite could not create its files there
+2. Deploy the service once with `DATABASE_ALLOW_CREATE=1` and check the log for `Created a new database`
+3. Remove `DATABASE_ALLOW_CREATE` and redeploy
+
+### Moving an existing database onto a host
+
+To start a new deployment from an existing `.db` file, for example a backup from another host:
+
+1. Deploy the service with an empty data directory owned by uid `1001`. The empty-database guard keeps the container restarting, which is expected
+2. Run `./devops/restore-db.sh /path/to/harborstats.db`. It stops the container, copies the file into its `/data` and starts it again (see below)
+
+## Inspecting the database
+
+There is no database admin UI. To look at the data, inspect a **backup copy** with the `sqlite3` CLI rather than the live file:
+
+```bash
+./devops/backup-db.sh
+sqlite3 -readonly /var/backups/harborstats/harborstats-20260422T040000Z.db
+```
+
+The `sqlite3` CLI is also in the app image for quick read-only checks, for example row counts:
+
+```bash
+docker exec harborstats-web sqlite3 -readonly /data/harborstats.db "select count(*) from games;"
+```
+
+`sqlite3` connections run with foreign keys off. If you ever must write by hand, run `PRAGMA foreign_keys = ON;` first, and take a backup before you do.
+
+## Script settings
+
+The scripts run from a checkout of this repo on the production host and read `devops/.env` by default:
 
 ```bash
 cp devops/.env.example devops/.env
 ```
 
-Both `backup-db.sh` and `restore-db.sh` automatically load `devops/.env` by default. Explicit shell environment variables still override values from that file.
-`deploy.sh` uses the same env-file behavior.
-
-Required values:
-
-| Variable | Required | Used by | Notes |
-| --- | --- | --- | --- |
-| `ADMIN_PASSWORD` | Yes | `web` | Shared password for the admin UI |
-| `ADMIN_SESSION_SECRET` | Yes | `web` | Secret used to sign admin session cookies |
-| `POSTGRES_PASSWORD` | No (defaults to `postgres`) | `db`, `web`, `migrate`, `baseline` | Password for the internal Postgres user; set a real value in production |
-
-Optional app values:
+Explicit shell environment variables override values from that file. To read a different file, set `ENV_FILE=/path/to/file.env`.
 
 | Variable | Default | Used by | Notes |
 | --- | --- | --- | --- |
-| `ADMIN_SESSION_VERSION` | `1` | `web` | Bump it and redeploy `web` to invalidate all existing admin sessions without rotating `ADMIN_SESSION_SECRET`. Unset or empty renders as `1` |
+| `BACKUP_DIR` | `/var/backups/harborstats` | `backup-db.sh` | Host directory where backups and checksum files are written |
+| `RETENTION_DAYS` | `30` | `backup-db.sh` | Number of days to keep old `harborstats-*.db` and `.db.sha256` files |
+| `CONTAINER_NAME` | `harborstats-web` | both | The app container |
+| `STARTUP_TIMEOUT_SECONDS` | `120` | `restore-db.sh` | How long to wait for the app's startup line after restarting the container before failing |
 
-Required values when using the `pgadmin` profile:
-
-| Variable | Required | Used by | Notes |
-| --- | --- | --- | --- |
-| `PGADMIN_DEFAULT_EMAIL` | Yes | `pgadmin` | Initial pgAdmin login email |
-| `PGADMIN_DEFAULT_PASSWORD` | Yes | `pgadmin` | Initial pgAdmin login password |
-
-Optional backup and restore script values:
-
-| Variable | Default | Used by | Notes |
-| --- | --- | --- | --- |
-| `BACKUP_DIR` | `/var/backups/harborstats` | `backup-db.sh` | Host directory where dumps and checksum files are written |
-| `RETENTION_DAYS` | `30` | `backup-db.sh` | Number of days to keep old `.dump` and `.sha256` files |
-| `DATABASE_NAME` | `harborstats` | `backup-db.sh`, `restore-db.sh` | Database name used for `pg_dump`, `dropdb`, `createdb`, and `pg_restore` |
-| `POSTGRES_USER` | `postgres` | `backup-db.sh`, `restore-db.sh` | Database user passed to Postgres CLI tools inside the container |
-
-Notes:
-
-- `DATABASE_URL` for the deployed app is built in the compose file as `postgres://postgres:${POSTGRES_PASSWORD:-postgres}@db:5432/harborstats`
-- `migrate` and `baseline` also get their `DATABASE_URL` from the compose file
-- `POSTGRES_PASSWORD` is only applied when the `pgdata` volume is first initialized. To change it for an existing deployment, run `docker exec -it harborstats-db psql -U postgres -d harborstats -c "ALTER USER postgres WITH PASSWORD 'new-password';"`, update `devops/.env`, then restart the stack
-- `restore-db.sh` restarts `web`, so `ADMIN_PASSWORD` and `ADMIN_SESSION_SECRET` need to be present in `devops/.env` or exported in the shell before you restore
-- Keep a bumped `ADMIN_SESSION_VERSION` in `devops/.env` rather than only in your shell, otherwise the next deploy or restore restarts `web` with the default `1` and re-validates the sessions you meant to invalidate
-- If you want the scripts to read a different env file, set `ENV_FILE=/path/to/file.env`
-
-Example:
-
-```bash
-cp devops/.env.example devops/.env
-./devops/deploy.sh
-```
-
-## Standard Deployment Flow
-
-The intended deployment entrypoint is:
-
-```bash
-./devops/deploy.sh
-```
-
-The deploy sequence is:
-
-1. Pull the latest changes into the repo with `git -C "$REPO_DIR" pull`
-2. Start the database service
-3. Run the `migrate` job
-4. Build and start the `web` service
-
-The deploy script does not run the `baseline` job by default. Treat baseline as a manual, one-time operation for an existing database that already contains the initial schema but does not yet have the first Drizzle migration marker.
-
-### Manual Baseline
-
-Only run baseline after verifying the database already has the initial HarborStats tables. For example, inspect the database directly or use pgAdmin, then run:
-
-```bash
-docker compose --env-file devops/.env -f devops/docker-compose.yml run --build --rm baseline
-```
-
-After baseline has marked the first migration as complete, use the normal deploy flow and migration job for subsequent schema updates.
-
-### Optional pgAdmin
-
-pgAdmin is behind an opt-in compose profile and binds to localhost only. Add `PGADMIN_DEFAULT_EMAIL` and `PGADMIN_DEFAULT_PASSWORD` to `devops/.env` or export them in the shell, then start it with:
-
-```bash
-docker compose --env-file devops/.env --profile pgadmin -f devops/docker-compose.yml up -d pgadmin
-```
-
-## Manual Docker Compose commands
-
-If you need to operate the stack manually instead of using the script:
-
-```bash
-docker compose --env-file devops/.env -f devops/docker-compose.yml up -d db
-docker compose --env-file devops/.env -f devops/docker-compose.yml run --build --rm migrate
-docker compose --env-file devops/.env -f devops/docker-compose.yml up --build -d web
-```
-
-Useful follow-up commands:
-
-```bash
-docker compose -f devops/docker-compose.yml ps
-docker compose -f devops/docker-compose.yml logs -f web
-docker compose -f devops/docker-compose.yml logs -f db
-```
+The scripts need only `docker` and `sha256sum` (or `shasum`). They never read the app's settings and do not depend on which compose project created the container.
 
 ## Database backups
 
-This backup flow is for the production deployment described in this directory. It is not part of the local development setup in `web/docker-compose.yml`.
+Local development uses a SQLite file under `web/data/` and has no backup script.
 
 ### Backup behavior
 
-- Backups are logical PostgreSQL dumps created with `pg_dump --format=custom`
-- Dumps are written on the Docker host, not inside the container
-- Default backup directory: `/var/backups/harborstats`
-- Default retention: `30` days
-- The backup script also writes a sibling `.sha256` file when a checksum utility is available on the host
-- Old `.dump` and `.dump.sha256` files older than `RETENTION_DAYS` are pruned automatically
+- Backups are full copies of the SQLite database taken with `VACUUM INTO` inside the running container. It reads a consistent snapshot in one transaction while the app keeps writing; a plain file copy of a live WAL database could be torn
+- Each backup is checked with `PRAGMA integrity_check` before it leaves the container, and the copy on the host must have the same sha256 as the checked file; otherwise the script fails and leaves no `.db` behind
+- Backups are written on the Docker host as `harborstats-<UTC timestamp>.db`, each with a sibling `.db.sha256`
+- Default retention: `30` days. Only `harborstats-*.db` and `harborstats-*.db.sha256` files older than `RETENTION_DAYS` are pruned. Older Postgres dumps (`*.dump`, `*.dump.sha256`) in the same folder are never pruned; remove them by hand when they are no longer needed
+- The container must be running; the script fails if it is not
 
-Because backups stay on the same host, this protects against accidental data loss inside the running stack but does **not** protect against total host loss or disk failure.
+Because backups stay on the same host, this protects against accidental data loss but does **not** protect against total host loss or disk failure.
 
 ### Run a one-off backup
 
-Run this from the repo checkout on the production host:
+From the repo checkout on the production host:
 
 ```bash
 ./devops/backup-db.sh
 ```
 
-Optional overrides:
-
-- set `BACKUP_DIR` or `RETENTION_DAYS` in `devops/.env`
-- or override them per command, for example:
+Override the directory or retention per command if needed:
 
 ```bash
 BACKUP_DIR=/srv/harborstats/backups RETENTION_DAYS=14 ./devops/backup-db.sh
@@ -171,80 +127,73 @@ BACKUP_DIR=/srv/harborstats/backups RETENTION_DAYS=14 ./devops/backup-db.sh
 
 The script will:
 
-1. Start `db` if needed
-2. Wait for the database to become healthy
-3. Write a timestamped dump such as `/var/backups/harborstats/harborstats-20260422T040000Z.dump`
-4. Write a checksum file beside it when available
-5. Delete expired backup files older than the retention window
-
-To see the backups currently on disk:
-
-```bash
-ls -lh /var/backups/harborstats
-```
+1. Check that the container is running
+2. Write a snapshot with `VACUUM INTO` to a temporary file in `/data` inside the container
+3. Run `PRAGMA integrity_check` on it and stop unless the result is `ok`
+4. Copy it to the host as, for example, `/var/backups/harborstats/harborstats-20260422T040000Z.db`, and check its sha256 against the container copy
+5. Write the `.db.sha256` file beside it
+6. Remove the temporary file from the container and delete SQLite backups older than the retention window
 
 ### Schedule the nightly backup
 
-The intended scheduler is host-managed cron, not an extra Docker service.
-
-Example crontab entry for daily backups at midnight Eastern Time:
+The scheduler is host-managed cron, not a Docker service. Example entry for daily backups at midnight Eastern Time:
 
 ```cron
 CRON_TZ=America/New_York
 0 0 * * * cd /path/to/harborstats && ./devops/backup-db.sh >> /var/log/harborstats-db-backup.log 2>&1
 ```
 
-Install it with `crontab -e` on the production host, replacing `/path/to/harborstats` with the real checkout path.
+Install it with `crontab -e` on the production host, replacing `/path/to/harborstats` with the checkout path. The checkout only supplies the scripts: pull it to update them; the app itself comes from the image.
 
 ### Restore from a backup
 
-Restores are in-place production recovery operations. Expect application downtime while the restore is running.
+Restores are in-place production recovery operations. Expect downtime while the restore runs.
 
 Before you restore:
 
-1. Make sure you have picked the correct `.dump` file from the host backup directory
-2. Confirm the repo checkout contains the app version you want to run after recovery
-3. Consider taking a fresh backup first if you might need to roll back the restore attempt itself
+1. Make sure you have picked the correct `harborstats-*.db` file from the backup directory
+2. Take a fresh backup first if you might need to roll back the restore attempt itself
 
 To restore:
 
 ```bash
-./devops/restore-db.sh /var/backups/harborstats/harborstats-20260422T040000Z.dump
+./devops/restore-db.sh /var/backups/harborstats/harborstats-20260422T040000Z.db
 ```
 
 The restore script will:
 
-1. Ask for confirmation by requiring you to type `harborstats`
-2. Stop the `web` service so the app cannot write during recovery
-3. Start `db` and wait for it to become healthy
-4. Terminate active connections to the `harborstats` database
-5. Drop and recreate the `harborstats` database
-6. Restore the selected dump with `pg_restore`
-7. Run the existing `migrate` job so the restored schema matches the deployed app code
-8. Start `web` again
+1. Refuse a file that is not a SQLite database (for example an old `.dump`)
+2. Verify the file against its sibling `.sha256`, when one exists, and stop on a mismatch
+3. Ask for confirmation by requiring you to type `harborstats`
+4. Find the container and the image it runs, and stop before changing anything if there is no container
+5. Stop the container so the app cannot write during recovery
+6. In a one-off root container from the same image, with the app container's mounts (`--volumes-from`) and no network: copy the backup into `/data`, check that the copy's sha256 equals the backup's, make `/data` and the file owned by uid `1001`, delete the old `harborstats.db-wal` and `harborstats.db-shm`, and move the copy to `/data/harborstats.db`. The script prints the sha256 of the file in `/data`
+7. Start the container again and wait for its startup line. If the container exits or restarts instead, or the line does not appear within `STARTUP_TIMEOUT_SECONDS`, it prints the last log lines and exits non-zero. Pending migrations, if any, run at startup
 
-If you want to inspect the available backups before restoring:
+The restore never sets `DATABASE_ALLOW_CREATE`. The printed sha256 is the file as restored; once the app opens it, SQLite switches it to WAL mode, which changes the file's header and so its checksum.
 
-```bash
-ls -lh /var/backups/harborstats/*.dump
-```
+Because the container keeps its settings, a restore needs nothing from the deploying stack. A redeploy of that stack later leaves the restored file in place, since it lives in the mounted directory, not in the container.
 
 ## Image build details
 
-The deploy stack depends on `web/Dockerfile`:
+`web/Dockerfile`'s `runner` target is the published image. It:
 
-- `runner`: production app image used by the `web` service
-- `migrator`: lightweight image containing migrations and migration scripts for the `migrate` and `baseline` jobs
+- contains the Next.js standalone server and the native `better-sqlite3` binding (a prebuilt `linuxmusl` binary, so no build tools are needed)
+- contains `db/migrations`, applied at startup
+- creates `/data` owned by the app user (uid `1001`)
+- sets `DATABASE_PATH=/data/harborstats.db`
+- includes the `sqlite3` CLI, used by the scripts and for inspection
 
-Because the compose file builds from `../web`, deploys should be run from a checkout that already contains the desired application code.
+To build it locally, for example to try a Dockerfile change:
+
+```bash
+docker build --target runner -t harborstats:local web
+```
 
 ## Assumptions and caveats
 
-- This is a single-host Docker Compose deployment, not a full multi-environment platform
-- The compose file currently exposes the app directly on port `23413`; any reverse proxy, TLS termination, or domain routing is external to this repo
-- `pgadmin` is disabled by default, requires explicit credentials, and only publishes on localhost
-- Database data persists in the Docker `pgdata` named volume
-- Local development uses `web/docker-compose.yml`, not the deployment compose file in this directory
+- This is a single-host deployment, not a multi-environment platform
+- The app is published directly on a host port; TLS and domain routing are handled outside this repo
 
 ### Restrict origin access to the CDN/proxy (security)
 
@@ -254,14 +203,14 @@ the admin-login / game-unlock **rate limiter** and for the **audit log** actor
 IP. Those headers are only trustworthy when they are set by the fronting
 CDN/proxy (Cloudflare).
 
-Because the compose stack publishes the app directly on host port `23413`, any
-client that can reach the origin **without going through Cloudflare** can spoof
+Because the app is published directly on a host port, any client that can
+reach the origin **without going through Cloudflare** can spoof
 `cf-connecting-ip` to a rotating value and thereby bypass the per-IP rate limit
 (enabling password brute force) and poison audit-log IPs. Mitigate by ensuring
 the origin is only reachable via the CDN, for example:
 
-- Firewall port `23413` so only Cloudflare IP ranges can connect
+- Firewall the published port so only Cloudflare IP ranges can connect
   (<https://www.cloudflare.com/ips/>), or bind it to localhost
-  (`127.0.0.1:23413:3000`) and front it with a local reverse proxy, and
+  (`127.0.0.1:<port>:3000`) and front it with a local reverse proxy, and
 - Consider Cloudflare Tunnel / Authenticated Origin Pulls so the origin never
   accepts direct public traffic.

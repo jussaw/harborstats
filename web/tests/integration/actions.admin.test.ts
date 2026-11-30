@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { cookies } from 'next/headers';
-import { loginAction } from '@/app/admin/actions';
+import { loginAction, logoutAction } from '@/app/admin/actions';
 import { updateGameAction, deleteGameAction } from '@/app/admin/games/actions';
 import {
   createPlayerAction,
@@ -105,6 +105,43 @@ describe('admin login action', () => {
   );
 });
 
+describe('admin logout action', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  test('logoutAction throws when no valid admin session cookie is present', async () => {
+    setupMissingAdminSession();
+
+    await expect(logoutAction()).rejects.toThrow('Admin authentication required');
+    expect(await db.select().from(auditLogs).where(eq(auditLogs.action, 'admin.logout'))).toHaveLength(
+      0,
+    );
+  });
+
+  test('logoutAction clears the cookie and records an audit row for an authenticated admin', async () => {
+    vi.stubEnv('ADMIN_SESSION_SECRET', 'test-secret');
+    const sessionCookie = await signSession();
+    const deleteMock = vi.fn();
+    vi.mocked(cookies).mockResolvedValue({
+      get: vi.fn((name: string) =>
+        name === ADMIN_COOKIE_NAME ? { value: sessionCookie } : undefined,
+      ),
+      delete: deleteMock,
+    } as unknown as Awaited<ReturnType<typeof cookies>>);
+
+    await expect(logoutAction()).rejects.toMatchObject({ path: '/admin/login' });
+    expect(deleteMock).toHaveBeenCalledWith(ADMIN_COOKIE_NAME);
+
+    const rows = await db
+      .select()
+      .from(auditLogs)
+      .where(eq(auditLogs.action, 'admin.logout'));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ actorType: 'admin', summary: 'Admin signed out' });
+  });
+});
+
 describe('admin game actions', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -194,6 +231,38 @@ describe('admin game actions', () => {
 
     const [storedGame] = await db.select().from(games).where(eq(games.id, game.id));
     expect(storedGame).toMatchObject({ notes: 'Original' });
+  });
+
+  test('updateGameAction rejects missing played_at and preserves the original game date', async () => {
+    await setupValidAdminSession();
+    const alice = await createTestPlayer({ name: 'Alice' });
+    const game = await createTestGame({
+      notes: 'Original',
+      players: [{ playerId: alice.id, score: 6, isWinner: true }],
+    });
+
+    const formData = new FormData();
+    formData.set('game_id', String(game.id));
+    // No played_at key — simulates an absent field rather than a blank one.
+    formData.set('notes', 'Should not save');
+    formData.set('player_id_0', String(alice.id));
+    formData.set('score_0', '8');
+
+    await expect(updateGameAction(formData)).resolves.toEqual({
+      ok: false,
+      error: 'Played date must be valid.',
+    });
+    expect(mocked.redirectMock).not.toHaveBeenCalled();
+
+    const [storedGame] = await db.select().from(games).where(eq(games.id, game.id));
+    expect(storedGame.playedAt.toISOString()).toBe(game.playedAt.toISOString());
+    expect(storedGame.notes).toBe('Original');
+
+    const updateAudits = await db
+      .select()
+      .from(auditLogs)
+      .where(eq(auditLogs.action, 'game.update'));
+    expect(updateAudits).toHaveLength(0);
   });
 
   test('updateGameAction handles a stale edit submitted after the game was deleted', async () => {
