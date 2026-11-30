@@ -23,6 +23,10 @@ This repository has multiple areas with different responsibilities. Start at the
 - Every state-changing action must be recorded in the audit system. When you implement a new
   action, record it via `recordAudit()` — see "Audit Requirements" in `web/AGENTS.md`.
 
+## Infrastructure Details
+
+This repo is public. Never write details of the personal infrastructure the site runs on into files, commit messages, PR or issue text, or code comments: machine and host names, the hardware, other repositories (compose stacks, dotfiles), deploy and update tools, LAN addresses, ports, host paths, or the proxy, tunnel and monitoring setup. Write "the home server" or "the host" instead. The `deploy (prod)` job reads the host's address from the `DEPLOY_URL` variable and its token from the `DEPLOY_TOKEN` secret, both in the `prod` environment, so neither belongs in the workflow.
+
 ## Commit Messages
 
 Use the Conventional Commits format: `type(scope): subject`.
